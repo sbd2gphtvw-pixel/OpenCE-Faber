@@ -1,0 +1,83 @@
+name: Build OpenCE-Faber Android APK (Signed)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies (Ninja, CMake, Clang, NDK)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake clang lld unzip curl
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -sSL https://google.com -o cmdline-tools.zip
+          unzip -q cmdline-tools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
+
+      - name: Build Android APK
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+        run: |
+          if [ -f tools/ci_build.py ]; then
+            python3 tools/ci_build.py android release
+          else
+            python3 configure.py
+            ninja android_apk
+          fi
+
+      - name: Align and Sign APK with Persistent Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p output
+          RAW_APK=$(find . -name "*.apk" | head -n 1)
+          
+          # Decode keystore from GitHub Secret
+          echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+          
+          # Align the APK (required for Android 11+)
+          "$ANDROID_HOME/build-tools/34.0.0/zipalign" -v -p 4 "$RAW_APK" aligned.apk
+          
+          # Sign the aligned APK using your persistent keystore
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --out output/OpenCE-Faber-Signed.apk \
+            aligned.apk
+          
+          # Verify the signature
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify output/OpenCE-Faber-Signed.apk
+
+      - name: Upload Signed Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCE-Faber-Signed-APK
+          path: output/OpenCE-Faber-Signed.apk
+          if-no-files-found: error
